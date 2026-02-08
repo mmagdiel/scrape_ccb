@@ -145,3 +145,6 @@ dist
 
 ccb_empresas.json
 a_ccb_empresas.json
+ccb_empresas_enriched.json
+ccb_empresas_enriched.ndjson
+marketing_companies.xlsx
