@@ -7,6 +7,7 @@ const fs = require("fs");
 
 const START_URL = "https://negocios.ccb.org.co/2-directorio-de-empresas";
 const OUT_JSON = "ccb_empresas.json";
+const PAGE_SIZE = 20;
 
 async function extractItemList(page) {
   await page.waitForSelector("#js-product-list", { timeout: 60000 });
@@ -35,19 +36,46 @@ async function extractItemList(page) {
   });
 }
 
-async function getTotalPages(page) {
+async function detectTotalPages(page) {
   await page.waitForSelector("#js-product-list nav.pagination", {
     timeout: 60000,
   });
 
-  // En tu HTML aparece un link directo a la última página (225).
-  const last = await page
-    .locator('#js-product-list nav.pagination a.js-search-link[href*="page="]')
-    .last()
-    .getAttribute("href");
+  // 1) Intento principal: máximo page= encontrado en links de paginación
+  const maxFromLinks = await page.evaluate(() => {
+    const links = Array.from(
+      document.querySelectorAll(
+        '#js-product-list nav.pagination a.js-search-link[href*="page="]',
+      ),
+    );
 
-  const m = last?.match(/[?&]page=(\d+)/);
-  return m ? Number(m[1]) : 1;
+    let max = 1;
+    for (const a of links) {
+      // Ignora explícitamente "next"
+      if (a.getAttribute("rel") === "next") continue;
+
+      const href = a.getAttribute("href") || "";
+      const m = href.match(/[?&]page=(\d+)/);
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+    return max;
+  });
+
+  if (maxFromLinks && maxFromLinks > 1) return maxFromLinks;
+
+  // 2) Fallback: calcular desde "Mostrar 1-20 of 4482 Empresas"
+  const totalItems = await page.evaluate(() => {
+    const nav = document.querySelector("#js-product-list nav.pagination");
+    if (!nav) return null;
+    const txt = nav.textContent || "";
+    // soporta "of 4482" (inglés) y por si cambia a "de 4482"
+    const m = txt.match(/\b(?:of|de)\s+(\d+)\b/i);
+    return m ? Number(m[1]) : null;
+  });
+
+  if (totalItems) return Math.ceil(totalItems / PAGE_SIZE);
+
+  return 1;
 }
 
 (async () => {
@@ -60,16 +88,33 @@ async function getTotalPages(page) {
 
   await page.goto(START_URL, { waitUntil: "domcontentloaded" });
 
-  const totalPages = await getTotalPages(page);
+  const totalPages = await detectTotalPages(page);
   console.log(`Total páginas detectadas: ${totalPages}`);
 
   for (let p = 1; p <= totalPages; p += 1) {
-    const url =
-      p === 1 ? START_URL : `${START_URL}?page=${encodeURIComponent(p)}`;
+    const url = p === 1 ? START_URL : `${START_URL}?page=${p}`;
 
     await page.goto(url, { waitUntil: "domcontentloaded" });
 
+    // Espera a que el rel=next apunte a la página correcta (sirve como señal de que
+    // la paginación corresponde a la página actual y no quedó “vieja”)
+    if (p < totalPages) {
+      await page.waitForFunction(
+        (expectedNext) => {
+          const a = document.querySelector(
+            '#js-product-list nav.pagination a[rel="next"]',
+          );
+          if (!a) return true; // en última página puede no existir
+          const href = a.getAttribute("href") || "";
+          return href.includes(`page=${expectedNext}`);
+        },
+        p + 1,
+        { timeout: 60000 },
+      );
+    }
+
     const items = await extractItemList(page);
+
     for (const it of items) {
       if (!seen.has(it.url)) {
         seen.add(it.url);
@@ -81,7 +126,6 @@ async function getTotalPages(page) {
       `Página ${p}/${totalPages}: +${items.length} (total únicos: ${results.length})`,
     );
 
-    // checkpoint por si falla
     fs.writeFileSync(OUT_JSON, JSON.stringify(results, null, 2), "utf8");
   }
 
